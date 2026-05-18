@@ -87,7 +87,8 @@ class TestHandleResumeCommand:
         result = await runner._handle_resume_command(event)
         assert "Research" in result
         assert "Coding" in result
-        assert "Named Sessions" in result
+        assert "Recent Sessions" in result
+        assert "/resume 1" in result
         db.close()
 
     @pytest.mark.asyncio
@@ -100,7 +101,8 @@ class TestHandleResumeCommand:
         event = _make_event(text="/resume")
         runner = _make_runner(session_db=db, event=event)
         result = await runner._handle_resume_command(event)
-        assert "No named sessions" in result
+        assert "Recent Sessions" in result
+        assert "sess_001" in result
         assert "/title" in result
         db.close()
 
@@ -137,6 +139,64 @@ class TestHandleResumeCommand:
         runner = _make_runner(session_db=db, event=event)
         result = await runner._handle_resume_command(event)
         assert "No session found" in result
+        db.close()
+
+    @pytest.mark.asyncio
+    async def test_resume_previous_switches_to_most_recent_other_session(self, tmp_path):
+        """/resume previous switches to the most recent session excluding current."""
+        from hermes_state import SessionDB
+        db = SessionDB(db_path=tmp_path / "state.db")
+        db.create_session("old_session", "telegram")
+        db.append_message("old_session", "user", "older work")
+        db.create_session("previous_session", "telegram")
+        db.append_message("previous_session", "user", "previous work")
+        db.create_session("current_session_001", "telegram")
+
+        event = _make_event(text="/resume previous")
+        runner = _make_runner(session_db=db, current_session_id="current_session_001",
+                              event=event)
+        result = await runner._handle_resume_command(event)
+
+        assert "Resumed" in result
+        call_args = runner.session_store.switch_session.call_args
+        assert call_args[0][1] == "previous_session"
+        db.close()
+
+    @pytest.mark.asyncio
+    async def test_resume_by_number_from_recent_list(self, tmp_path):
+        """/resume 1 switches to the first recent non-current session."""
+        from hermes_state import SessionDB
+        db = SessionDB(db_path=tmp_path / "state.db")
+        db.create_session("numbered_session", "telegram")
+        db.append_message("numbered_session", "user", "numbered work")
+        db.create_session("current_session_001", "telegram")
+
+        event = _make_event(text="/resume 1")
+        runner = _make_runner(session_db=db, current_session_id="current_session_001",
+                              event=event)
+        result = await runner._handle_resume_command(event)
+
+        assert "Resumed" in result
+        call_args = runner.session_store.switch_session.call_args
+        assert call_args[0][1] == "numbered_session"
+        db.close()
+
+    @pytest.mark.asyncio
+    async def test_resume_by_exact_session_id(self, tmp_path):
+        """/resume <session id> switches without requiring a title."""
+        from hermes_state import SessionDB
+        db = SessionDB(db_path=tmp_path / "state.db")
+        db.create_session("target_session_id", "telegram")
+        db.create_session("current_session_001", "telegram")
+
+        event = _make_event(text="/resume target_session_id")
+        runner = _make_runner(session_db=db, current_session_id="current_session_001",
+                              event=event)
+        result = await runner._handle_resume_command(event)
+
+        assert "Resumed" in result
+        call_args = runner.session_store.switch_session.call_args
+        assert call_args[0][1] == "target_session_id"
         db.close()
 
     @pytest.mark.asyncio

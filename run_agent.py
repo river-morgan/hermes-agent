@@ -942,6 +942,7 @@ class AIAgent:
         checkpoints_enabled: bool = False,
         checkpoint_max_snapshots: int = 50,
         pass_session_id: bool = False,
+        gateway_session_callback: callable = None,
     ):
         """
         Initialize the AI Agent.
@@ -1133,6 +1134,7 @@ class AIAgent:
         self.thinking_callback = thinking_callback
         self.reasoning_callback = reasoning_callback
         self.clarify_callback = clarify_callback
+        self.gateway_session_callback = gateway_session_callback
         self.step_callback = step_callback
         self.stream_delta_callback = stream_delta_callback
         self.interim_assistant_callback = interim_assistant_callback
@@ -1765,6 +1767,48 @@ class AIAgent:
                 if _tname:
                     self.valid_tool_names.add(_tname)
                     _existing_tool_names.add(_tname)
+
+        # Gateway-only session control. This is intentionally injected by the
+        # gateway constructor callback rather than globally registered: CLI and
+        # subagents cannot safely mutate chat routing state.
+        if self.gateway_session_callback and self.tools is not None:
+            _existing_tool_names = {
+                t.get("function", {}).get("name")
+                for t in self.tools
+                if isinstance(t, dict)
+            }
+            if "gateway_session" not in _existing_tool_names:
+                self.tools.append({
+                    "type": "function",
+                    "function": {
+                        "name": "gateway_session",
+                        "description": (
+                            "Gateway session controls for the current messaging chat. "
+                            "Use when the user asks to list sessions, resume/switch "
+                            "sessions, or go back to the previous session."
+                        ),
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "action": {
+                                    "type": "string",
+                                    "enum": ["list", "resume", "previous"],
+                                    "description": "List recent sessions, resume a target, or resume the previous session.",
+                                },
+                                "target": {
+                                    "type": "string",
+                                    "description": "Session id, title, or numeric list index for action='resume'.",
+                                },
+                                "limit": {
+                                    "type": "integer",
+                                    "description": "Maximum sessions to list.",
+                                },
+                            },
+                            "required": ["action"],
+                        },
+                    },
+                })
+                self.valid_tool_names.add("gateway_session")
 
         # Skills config: nudge interval for skill creation reminders
         self._skill_nudge_interval = 10
@@ -9130,6 +9174,10 @@ class AIAgent:
                 choices=function_args.get("choices"),
                 callback=self.clarify_callback,
             )
+        elif function_name == "gateway_session":
+            if not self.gateway_session_callback:
+                return json.dumps({"success": False, "error": "Gateway session controls are not available in this context."})
+            return self.gateway_session_callback(function_args)
         elif function_name == "delegate_task":
             return self._dispatch_delegate_task(function_args)
         else:
@@ -9675,6 +9723,14 @@ class AIAgent:
                 tool_duration = time.time() - tool_start_time
                 if self._should_emit_quiet_tool_messages():
                     self._vprint(f"  {_get_cute_tool_message_impl('clarify', function_args, tool_duration, result=function_result)}")
+            elif function_name == "gateway_session":
+                if not self.gateway_session_callback:
+                    function_result = json.dumps({"success": False, "error": "Gateway session controls are not available in this context."})
+                else:
+                    function_result = self.gateway_session_callback(function_args)
+                tool_duration = time.time() - tool_start_time
+                if self._should_emit_quiet_tool_messages():
+                    self._vprint(f"  {_get_cute_tool_message_impl('gateway_session', function_args, tool_duration, result=function_result)}")
             elif function_name == "delegate_task":
                 tasks_arg = function_args.get("tasks")
                 if tasks_arg and isinstance(tasks_arg, list):

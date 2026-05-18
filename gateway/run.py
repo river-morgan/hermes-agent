@@ -176,6 +176,30 @@ def _last_transcript_timestamp(history: Optional[List[Dict[str, Any]]]) -> Any:
     return None
 
 
+_BUSY_INPUT_SUFFIX_RE = re.compile(r"(?s)^(?P<body>.*?)(?:\s+)(?P<suffix>-[qsa])\s*$")
+
+
+def _extract_busy_input_suffix(text: Optional[str]) -> tuple[str, Optional[str]]:
+    """Strip a trailing busy-input suffix and return its mode override.
+
+    Supported suffixes are deliberately tiny and require whitespace before the
+    marker so normal words like ``post-a`` are not treated as gateway control:
+      * ``-q`` — queue/replace the next turn
+      * ``-s`` — steer into the currently running turn
+      * ``-a`` — append to the existing queued next turn
+    """
+    if not text:
+        return text or "", None
+    match = _BUSY_INPUT_SUFFIX_RE.match(text)
+    if not match:
+        return text, None
+    suffix = match.group("suffix").lower()
+    body = match.group("body").rstrip()
+    if not body:
+        return text, None
+    return body, {"-q": "queue", "-s": "steer", "-a": "append"}[suffix]
+
+
 # ---------------------------------------------------------------------------
 # SSL certificate auto-detection for NixOS and other non-standard systems.
 # Must run BEFORE any HTTP library (discord, aiohttp, etc.) is imported.
@@ -1869,11 +1893,20 @@ class GatewayRunner:
 
         running_agent = self._running_agents.get(session_key)
 
+        # Users can override the configured busy behavior per-message with a
+        # tiny trailing suffix: ``-q`` queues, ``-s`` steers, ``-a`` appends to
+        # the already-queued next turn.  Strip the suffix before the text is
+        # delivered to the agent or stored in the pending slot.
+        stripped_text, suffix_mode = _extract_busy_input_suffix(event.text)
+        if suffix_mode:
+            event.text = stripped_text
+
         # Steer mode: inject mid-run via running_agent.steer() instead of
         # queueing + interrupting.  If the agent isn't running yet
         # (sentinel) or lacks steer(), or the payload is empty, fall back
         # to queue semantics so nothing is lost.
-        effective_mode = self._busy_input_mode
+        effective_mode = "queue" if suffix_mode == "append" else (suffix_mode or self._busy_input_mode)
+        append_to_pending = suffix_mode == "append"
         steered = False
         if effective_mode == "steer":
             steer_text = (event.text or "").strip()
@@ -1898,7 +1931,12 @@ class GatewayRunner:
         # successful steer — the text already landed inside the run and
         # must NOT also be replayed as a next-turn user message.
         if not steered:
-            merge_pending_message_event(adapter._pending_messages, session_key, event)
+            merge_pending_message_event(
+                adapter._pending_messages,
+                session_key,
+                event,
+                merge_text=append_to_pending,
+            )
 
         is_queue_mode = effective_mode == "queue"
         is_steer_mode = effective_mode == "steer"
@@ -7851,34 +7889,84 @@ class GatewayRunner:
         session_key = self._session_key_for_source(source)
         name = event.get_command_args().strip()
 
+        user_source = source.platform.value if source.platform else None
+        current_entry = self.session_store.get_or_create_session(source)
+
+        def _session_label(s: dict) -> str:
+            title = (s.get("title") or "").strip()
+            if title:
+                return title
+            preview = (s.get("preview") or "").strip()
+            if preview:
+                return preview
+            return s.get("id", "untitled")
+
+        def _recent_switchable_sessions(limit: int = 10) -> list[dict]:
+            sessions = self._session_db.list_sessions_rich(source=user_source, limit=limit)
+            return [s for s in sessions if s.get("id") != current_entry.session_id]
+
         if not name:
-            # List recent titled sessions for this user/platform
+            # List recent sessions for this user/platform. Historically this only
+            # showed titled sessions, which made `/resume` look useless in fresh
+            # gateway chats. Show unnamed sessions too and allow numeric resume.
             try:
-                user_source = source.platform.value if source.platform else None
-                sessions = self._session_db.list_sessions_rich(
-                    source=user_source, limit=10
-                )
-                titled = [s for s in sessions if s.get("title")]
-                if not titled:
+                sessions = _recent_switchable_sessions(limit=10)
+                if not sessions:
                     return (
-                        "No named sessions found.\n"
-                        "Use `/title My Session` to name your current session, "
-                        "then `/resume My Session` to return to it later."
+                        "No previous sessions found.\n"
+                        "Tip: use `/title My Session` to make important sessions easier to find."
                     )
-                lines = ["📋 **Named Sessions**\n"]
-                for s in titled[:10]:
-                    title = s["title"]
-                    preview = s.get("preview", "")[:40]
-                    preview_part = f" — _{preview}_" if preview else ""
-                    lines.append(f"• **{title}**{preview_part}")
-                lines.append("\nUsage: `/resume <session name>`")
+                lines = ["📋 **Recent Sessions**\n"]
+                for idx, s in enumerate(sessions[:10], start=1):
+                    label = _session_label(s)
+                    title_part = f"**{label}**" if s.get("title") else f"_{label}_"
+                    lines.append(f"{idx}. {title_part} — `{s.get('id')}`")
+                lines.append("\nUsage: `/resume previous`, `/resume 1`, `/resume <title>`, or `/resume <session id>`")
+                lines.append("Tip: `/title My Session` names the current session for easier switching.")
                 return "\n".join(lines)
             except Exception as e:
-                logger.debug("Failed to list titled sessions: %s", e)
+                logger.debug("Failed to list sessions: %s", e)
                 return f"Could not list sessions: {e}"
 
+        target_id = None
+        target_label = name
+
+        # Convenience aliases: `/resume previous` switches to the most recent
+        # session other than the current one; `/resume 2` uses the numbered list.
+        lowered = name.lower()
+        if lowered in {"previous", "prev", "last"}:
+            try:
+                sessions = _recent_switchable_sessions(limit=10)
+                if not sessions:
+                    return "No previous session found."
+                target_id = sessions[0].get("id")
+                target_label = _session_label(sessions[0])
+            except Exception as e:
+                logger.debug("Failed to resolve previous session: %s", e)
+                return f"Could not resolve previous session: {e}"
+        elif name.isdigit():
+            try:
+                sessions = _recent_switchable_sessions(limit=10)
+                idx = int(name)
+                if idx < 1 or idx > len(sessions):
+                    return f"No session #{idx}. Use `/resume` to see the numbered list."
+                chosen = sessions[idx - 1]
+                target_id = chosen.get("id")
+                target_label = _session_label(chosen)
+            except Exception as e:
+                logger.debug("Failed to resolve numbered session: %s", e)
+                return f"Could not resolve session #{name}: {e}"
+        else:
+            # Accept exact session IDs as well as titles.
+            try:
+                if self._session_db.get_session(name):
+                    target_id = name
+            except Exception:
+                target_id = None
+
         # Resolve the name to a session ID.
-        target_id = self._session_db.resolve_session_by_title(name)
+        if not target_id:
+            target_id = self._session_db.resolve_session_by_title(name)
         if not target_id:
             return (
                 f"No session found matching '**{name}**'.\n"
@@ -7892,9 +7980,8 @@ class GatewayRunner:
             logger.debug("Failed to resolve resume continuation for %s: %s", target_id, e)
 
         # Check if already on that session
-        current_entry = self.session_store.get_or_create_session(source)
         if current_entry.session_id == target_id:
-            return f"📌 Already on session **{name}**."
+            return f"📌 Already on session **{target_label}**."
 
         # Clear any running agent for this session key
         self._release_running_agent_state(session_key)
@@ -7913,7 +8000,7 @@ class GatewayRunner:
         self._evict_cached_agent(session_key)
 
         # Get the title for confirmation
-        title = self._session_db.get_session_title(target_id) or name
+        title = self._session_db.get_session_title(target_id) or target_label
 
         # Count messages for context
         history = self.session_store.load_transcript(target_id)
@@ -10746,6 +10833,87 @@ class GatewayRunner:
 
             turn_route = self._resolve_turn_agent_config(message, model, runtime_kwargs)
 
+            def _gateway_session_callback(args: dict) -> str:
+                """Synchronous tool callback for model-requested gateway session actions."""
+                try:
+                    action = str((args or {}).get("action") or "").lower().strip()
+                    target = str((args or {}).get("target") or "").strip()
+                    try:
+                        limit = int((args or {}).get("limit") or 10)
+                    except Exception:
+                        limit = 10
+                    limit = max(1, min(limit, 25))
+
+                    user_source = source.platform.value if source.platform else None
+                    current_entry = self.session_store.get_or_create_session(source)
+
+                    def _label(s: dict) -> str:
+                        return (s.get("title") or s.get("preview") or s.get("id") or "untitled").strip()
+
+                    def _recent() -> list[dict]:
+                        sessions = self._session_db.list_sessions_rich(source=user_source, limit=limit)
+                        return [s for s in sessions if s.get("id") != current_entry.session_id]
+
+                    if action == "list":
+                        sessions = _recent()
+                        return json.dumps({
+                            "success": True,
+                            "current_session_id": current_entry.session_id,
+                            "sessions": [
+                                {"index": i, "id": s.get("id"), "title": s.get("title"), "preview": s.get("preview")}
+                                for i, s in enumerate(sessions, start=1)
+                            ],
+                        }, ensure_ascii=False)
+
+                    if action == "previous":
+                        sessions = _recent()
+                        if not sessions:
+                            return json.dumps({"success": False, "error": "No previous session found."})
+                        chosen = sessions[0]
+                        target_id = chosen.get("id")
+                        target_label = _label(chosen)
+                    elif action == "resume":
+                        sessions = _recent()
+                        target_id = None
+                        target_label = target
+                        if target.isdigit():
+                            idx = int(target)
+                            if idx < 1 or idx > len(sessions):
+                                return json.dumps({"success": False, "error": f"No session #{idx}."})
+                            chosen = sessions[idx - 1]
+                            target_id = chosen.get("id")
+                            target_label = _label(chosen)
+                        elif target:
+                            try:
+                                if self._session_db.get_session(target):
+                                    target_id = target
+                            except Exception:
+                                target_id = None
+                            if not target_id:
+                                target_id = self._session_db.resolve_session_by_title(target)
+                        if not target_id:
+                            return json.dumps({"success": False, "error": f"No session found matching '{target}'."})
+                    else:
+                        return json.dumps({"success": False, "error": "Unsupported action. Use list, resume, or previous."})
+
+                    if current_entry.session_id == target_id:
+                        return json.dumps({"success": True, "already_current": True, "session_id": target_id})
+
+                    new_entry = self.session_store.switch_session(session_key, target_id)
+                    if not new_entry:
+                        return json.dumps({"success": False, "error": "Could not switch session."})
+                    self._evict_cached_agent(session_key)
+                    return json.dumps({
+                        "success": True,
+                        "switched": True,
+                        "session_id": target_id,
+                        "label": target_label,
+                        "note": "Session switch will apply to the next message in this chat.",
+                    }, ensure_ascii=False)
+                except Exception as exc:
+                    logger.exception("gateway_session tool failed")
+                    return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
+
             # Check agent cache — reuse the AIAgent from the previous message
             # in this session to preserve the frozen system prompt and tool
             # schemas for prompt cache hits.
@@ -10805,6 +10973,7 @@ class GatewayRunner:
                     gateway_session_key=session_key,
                     session_db=self._session_db,
                     fallback_model=self._fallback_model,
+                    gateway_session_callback=_gateway_session_callback,
                 )
                 if _cache_lock and _cache is not None:
                     with _cache_lock:
@@ -10814,6 +10983,7 @@ class GatewayRunner:
 
             # Per-message state — callbacks and reasoning config change every
             # turn and must not be baked into the cached agent constructor.
+            agent.gateway_session_callback = _gateway_session_callback
             agent.tool_progress_callback = progress_callback if tool_progress_enabled else None
             agent.step_callback = _step_callback_sync if _hooks_ref.loaded_hooks else None
             agent.stream_delta_callback = _stream_delta_cb
