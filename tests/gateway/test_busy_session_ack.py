@@ -272,6 +272,85 @@ class TestBusySessionAck:
         assert "Queued for the next turn" in content
 
     @pytest.mark.asyncio
+    async def test_suffix_q_overrides_interrupt_mode_and_strips_marker(self):
+        """Trailing -q queues this message even when default busy mode interrupts."""
+        runner, sentinel = _make_runner()
+        runner._busy_input_mode = "interrupt"
+        adapter = _make_adapter()
+
+        event = _make_event(text="use this after current task -q")
+        sk = build_session_key(event.source)
+        runner.adapters[event.source.platform] = adapter
+
+        agent = MagicMock()
+        runner._running_agents[sk] = agent
+
+        await runner._handle_active_session_busy_message(event, sk)
+
+        assert event.text == "use this after current task"
+        assert adapter._pending_messages[sk] is event
+        agent.interrupt.assert_not_called()
+        content = adapter._send_with_retry.call_args.kwargs.get("content", "")
+        assert "Queued for the next turn" in content
+
+    @pytest.mark.asyncio
+    async def test_suffix_s_overrides_queue_mode_and_steers(self):
+        """Trailing -s steers into the active run even when default mode queues."""
+        runner, sentinel = _make_runner()
+        runner._busy_input_mode = "queue"
+        adapter = _make_adapter()
+
+        event = _make_event(text="actually use the new project -s")
+        sk = build_session_key(event.source)
+        runner.adapters[event.source.platform] = adapter
+
+        agent = MagicMock()
+        agent.steer = MagicMock(return_value=True)
+        runner._running_agents[sk] = agent
+
+        with patch("gateway.run.merge_pending_message_event") as mock_merge:
+            await runner._handle_active_session_busy_message(event, sk)
+
+        assert event.text == "actually use the new project"
+        agent.steer.assert_called_once_with("actually use the new project")
+        agent.interrupt.assert_not_called()
+        mock_merge.assert_not_called()
+        content = adapter._send_with_retry.call_args.kwargs.get("content", "")
+        assert "Steered" in content
+
+    @pytest.mark.asyncio
+    async def test_suffix_a_appends_to_existing_queued_text(self):
+        """Trailing -a appends text to the pending turn instead of replacing it."""
+        runner, sentinel = _make_runner()
+        runner._busy_input_mode = "queue"
+        adapter = _make_adapter()
+
+        first = _make_event(text="first queued thought")
+        second = MessageEvent(
+            text="second queued thought -a",
+            message_type=MessageType.TEXT,
+            source=first.source,
+            message_id="msg2",
+        )
+        sk = build_session_key(first.source)
+        runner.adapters[first.source.platform] = adapter
+        runner._running_agents[sk] = MagicMock()
+
+        await runner._handle_active_session_busy_message(first, sk)
+        runner._busy_ack_ts[sk] = 0  # avoid debounce affecting assertions below
+        await runner._handle_active_session_busy_message(second, sk)
+
+        assert adapter._pending_messages[sk].text == "first queued thought\nsecond queued thought"
+
+    @pytest.mark.asyncio
+    async def test_suffix_requires_whitespace_before_marker(self):
+        """Words ending in -a/-q/-s are not treated as control suffixes."""
+        from gateway.run import _extract_busy_input_suffix
+
+        assert _extract_busy_input_suffix("talk about post-a") == ("talk about post-a", None)
+        assert _extract_busy_input_suffix("talk about post -a") == ("talk about post", "append")
+
+    @pytest.mark.asyncio
     async def test_debounce_suppresses_rapid_acks(self):
         """Second message within 30s should NOT send another ack."""
         runner, sentinel = _make_runner()
